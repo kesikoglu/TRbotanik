@@ -31,7 +31,11 @@ on:
       - 'scripts/ingest/build-real-dataset.mjs'
       - 'data/curated/image-blocklist.csv'
       - 'scripts/ingest/lib/**'
-      - '.github/workflows/refresh-data.yml'
+      # Bu iş akışının KENDİ dosyası bilerek listede YOK: yalnızca tetikleyici/
+      # yapılandırma düzenlemesi (ör. dal adı eklemek) saatler süren tam bir flora
+      # yenilemesini başlatıyordu — PR #12'de beklenmedik biçimde böyle oldu. İş
+      # akışı değiştirildikten sonra veri yenilenmek istenirse elle (Actions →
+      # Run workflow) tetiklenir.
   workflow_dispatch:
     inputs:
       species_limit:
