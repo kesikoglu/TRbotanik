@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - claude/turkiye-botanik-haritasi-di1550
+      - main
     paths:
       - 'supabase/**'
       - '.github/workflows/db-tests.yml'
