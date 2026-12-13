@@ -11,6 +11,7 @@ on:
   push:
     branches:
       - claude/turkiye-botanik-haritasi-di1550
+      - main
   workflow_dispatch:
 
 permissions:
