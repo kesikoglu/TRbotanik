@@ -40,13 +40,18 @@ export async function fetchJsonRetry(url, { retries = 5, timeoutMs = 30000 } = {
         throw err;
       }
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${url}`);
+        const err = new Error(`HTTP ${res.status}: ${url}`);
+        err.httpStatus = res.status;
+        throw err;
       }
       return await res.json();
     } catch (err) {
       clearTimeout(timer);
       lastErr = err;
-      if (attempt === retries) break;
+      // 4xx (429 hariç) kalıcı bir istemci hatasıdır — yeniden denemek yalnızca
+      // dakikalarca boşuna bekletir (ör. GBIF'in facet derinlik sınırındaki 400).
+      const permanent = err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 429;
+      if (permanent || attempt === retries) break;
       const backoffMs =
         err.retryAfterMs ?? Math.min(120000, 2000 * 2 ** attempt) + Math.random() * 500;
       await new Promise((resolve) => setTimeout(resolve, backoffMs));

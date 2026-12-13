@@ -2,11 +2,11 @@
 /**
  * GBIF'ten Türkiye'de kaydı olan damarlı bitki (Tracheophyta) türlerini keşfeder.
  *
- * Yöntem: `/v1/occurrence/search` üzerinde `facet=speciesKey` ile TEK bir sorgu
- * ailesinde (facetOffset ile sayfalanarak) Türkiye'de en az bir kaydı olan tüm
- * tür anahtarlarını ve kayıt sayılarını alır. Bu, planın ilk taslağındaki
- * "familya → cins → tür" iç içe facet gezintisinden çok daha ucuzdur ve GBIF'in
- * `facetOffset`/`facetLimit` sayfalamasıyla tek uç noktada tüm türleri verir.
+ * Yöntem: `/v1/occurrence/search` üzerinde önce `facet=familyKey`, sonra her
+ * familya için `facet=speciesKey` ile Türkiye'de en az bir kaydı olan tüm tür
+ * anahtarlarını ve kayıt sayılarını alır. Eskiden tek bir speciesKey listesi
+ * sayfalanıyordu; GBIF'in facet derinlik sınırı (bkz. `discoverSpeciesKeys`)
+ * bunu ~11.000 türde kırdı.
  *
  * Her tür anahtarı için `/v1/species/{key}` (kabul edilmemişse `acceptedKey`'e
  * takip edilir) ve `/v1/species/{key}/vernacularNames` (tr/en) çekilir.
@@ -22,7 +22,7 @@
 import { existsSync } from 'node:fs';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fetchJsonRetry, mapWithConcurrency } from './lib/http.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -39,25 +39,84 @@ const SPECIES_LIMIT = process.env['GBIF_SPECIES_LIMIT']
   ? Number(process.env['GBIF_SPECIES_LIMIT'])
   : null;
 
-async function discoverSpeciesKeys() {
-  const pageSize = 1000;
-  let offset = 0;
+/**
+ * GBIF bir facet listesinin ne kadar derine sayfalanabileceğini sınırlıyor:
+ * Aralık 2026'da `facetOffset=10000` çalışırken `facetOffset=11000` HTTP 400
+ * döndü ve tam flora yenilemesini ilk adımda düşürdü (Türkiye'deki tür anahtarı
+ * sayısı tek listede ~11.000'i aştı). Bu yüzden keşif artık TEK liste değil,
+ * familya başına ayrı listelerle yapılır; bir familya yine de sınırı aşarsa o
+ * familya cinslere bölünür. Bir tür tek bir familyaya/cinse ait olduğundan
+ * parçaların birleşimi tam listeyle aynıdır.
+ */
+export const FACET_PAGE_SIZE = 1000;
+/** `facetOffset + facetLimit` için ihtiyatlı tavan (gözlenen sınırın altında). */
+export const MAX_FACET_WINDOW = 10000;
+
+export class FacetOverflowError extends Error {}
+
+/**
+ * Tek bir facet alanının tüm değerlerini sayfalayarak toplar.
+ * Tavanı aşacaksa (ya da GBIF ilk sayfadan sonra 400 dönerse)
+ * `FacetOverflowError` fırlatır — çağıran sorguyu daha küçük parçalara böler.
+ *
+ * @param fetchJson  (url) => Promise<object>  — testlerde sahte GBIF verilir
+ * @returns {Promise<Map<number, number>>} anahtar -> kayıt sayısı
+ */
+export async function facetAll(fetchJson, filter, field, opts = {}) {
+  const pageSize = opts.pageSize ?? FACET_PAGE_SIZE;
+  const maxWindow = opts.maxWindow ?? MAX_FACET_WINDOW;
   const counts = new Map();
-  console.log('Türkiye Tracheophyta tür anahtarları keşfediliyor (facet sayfalama)…');
-  for (;;) {
+  for (let offset = 0; ; offset += pageSize) {
+    if (offset + pageSize > maxWindow) {
+      throw new FacetOverflowError(`${field} facet'i ${filter} için ${maxWindow} sınırını aşıyor`);
+    }
     const url =
-      `${GBIF}/occurrence/search?country=TR&taxonKey=${TRACHEOPHYTA_KEY}&limit=0` +
-      `&facet=speciesKey&facetLimit=${pageSize}&facetOffset=${offset}`;
-    const data = await fetchJsonRetry(url);
+      `${GBIF}/occurrence/search?${filter}&limit=0` +
+      `&facet=${field}&facetLimit=${pageSize}&facetOffset=${offset}`;
+    let data;
+    try {
+      data = await fetchJson(url);
+    } catch (err) {
+      if (err.httpStatus === 400 && offset > 0) {
+        throw new FacetOverflowError(`GBIF ${field} facet'ini offset=${offset}'te reddetti (${filter})`);
+      }
+      throw err;
+    }
     const page = data.facets?.[0]?.counts ?? [];
     for (const c of page) {
       if (c.name === null || c.name === undefined) continue;
       counts.set(Number(c.name), Number(c.count));
     }
-    console.log(`  facetOffset=${offset}: ${page.length} anahtar`);
-    if (page.length < pageSize) break;
-    offset += pageSize;
+    if (page.length < pageSize) return counts;
   }
+}
+
+/** Türkiye'de kaydı olan tüm Tracheophyta tür anahtarlarını familya/cins bölümlemesiyle bulur. */
+export async function discoverSpeciesKeys(fetchJson = fetchJsonRetry, opts = {}) {
+  const base = 'country=TR';
+  console.log('Türkiye Tracheophyta tür anahtarları keşfediliyor (familya bazında facet)…');
+  const families = await facetAll(fetchJson, `${base}&taxonKey=${TRACHEOPHYTA_KEY}`, 'familyKey', opts);
+  console.log(`  ${families.size} familya bulundu.`);
+
+  const counts = new Map();
+  let split = 0;
+  await mapWithConcurrency([...families.keys()], opts.concurrency ?? CONCURRENCY, async (familyKey) => {
+    let part;
+    try {
+      part = await facetAll(fetchJson, `${base}&taxonKey=${familyKey}`, 'speciesKey', opts);
+    } catch (err) {
+      if (!(err instanceof FacetOverflowError)) throw err;
+      split++;
+      part = new Map();
+      const genera = await facetAll(fetchJson, `${base}&taxonKey=${familyKey}`, 'genusKey', opts);
+      for (const genusKey of genera.keys()) {
+        const genusPart = await facetAll(fetchJson, `${base}&taxonKey=${genusKey}`, 'speciesKey', opts);
+        for (const [key, count] of genusPart) part.set(key, count);
+      }
+    }
+    for (const [key, count] of part) counts.set(key, count);
+  });
+  if (split) console.log(`  ${split} familya sınırı aştığı için cinslere bölündü.`);
   return counts;
 }
 
@@ -160,7 +219,10 @@ async function main() {
   console.log(`✓ ${Object.keys(checkpoint).length} tür data/raw/gbif/species.json içinde.`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// Yalnızca doğrudan çalıştırıldığında — testler fonksiyonları import edebilsin.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
