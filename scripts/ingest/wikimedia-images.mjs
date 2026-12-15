@@ -136,10 +136,11 @@ async function main() {
     console.log(`Var olan kontrol noktası: ${Object.keys(checkpoint).length} tür.`);
   }
 
-  const pending = ordered.filter((e) => {
-    const existing = checkpoint[String(e.gbifKey)];
-    return !existing || existing.length === 0;
-  });
+  // Yalnızca iNaturalist'te ARANMIŞ ama fotoğrafı bulunamamış türler. Henüz
+  // iNaturalist'te aranmamış türler (zaman bütçesi dolduğu için) atlanır —
+  // aksi hâlde Wikimedia'nın bulduğu görsel kontrol noktasına yazılınca
+  // iNaturalist o türü "aranmış" sayıp hiç aramazdı.
+  const pending = ordered.filter((e) => checkpoint[String(e.gbifKey)]?.length === 0);
   console.log(
     `${pending.length} tür Wikimedia Commons'ta aranacak ` +
       `(~${(pending.length / REQUESTS_PER_MINUTE).toFixed(0)} dk sürebilir).`,
