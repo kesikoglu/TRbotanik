@@ -21,6 +21,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchJsonRetry, rateLimiter } from './lib/http.mjs';
+import { timeBudget, setStepOutput } from './lib/budget.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const RAW_DIR = resolve(here, '../../data/raw/gbif');
@@ -135,16 +136,25 @@ async function main() {
   // Daha önce hiç fotoğraf bulunamayan (boş dizi) türler de yeniden denenir —
   // iNaturalist'in gözlem havuzu zamanla büyüyor, ve "needs_id" kapsamının
   // eklenmesinden önce kaydedilmiş boş sonuçlar artık güncel değil olabilir.
-  const pending = ordered.filter((e) => {
-    const existing = checkpoint[String(e.gbifKey)];
-    return !existing || existing.length === 0;
-  });
+  // Hiç aranmamış türler önce, daha önce aranıp fotoğrafı bulunamayanlar
+  // (yeniden deneme) sonra — zaman bütçesi dolarsa önce kapsam tamamlansın.
+  const neverSearched = ordered.filter((e) => !checkpoint[String(e.gbifKey)]);
+  const retry = ordered.filter((e) => checkpoint[String(e.gbifKey)]?.length === 0);
+  const pending = [...neverSearched, ...retry];
   console.log(`${pending.length} tür yeni işlenecek (~${(pending.length / REQUESTS_PER_MINUTE).toFixed(0)} dk sürebilir).`);
 
   const wait = rateLimiter(REQUESTS_PER_MINUTE);
   let processed = 0;
   let consecutiveFailures = 0;
+  const budget = timeBudget(Number(process.env['INAT_RESERVE_MINUTES'] ?? 30));
+  console.log(`Zaman bütçesi: ${budget.describe()}`);
+  let stoppedEarly = false;
   for (const entry of pending) {
+    if (budget.expired()) {
+      stoppedEarly = true;
+      console.log(`  ⏱ zaman bütçesi doldu — ${pending.length - processed} tür bir sonraki çalıştırmaya bırakılıyor.`);
+      break;
+    }
     await wait();
     try {
       const images = await fetchImagesFor(entry.canonicalName);
@@ -173,6 +183,11 @@ async function main() {
   await writeFile(IMAGES_FILE, JSON.stringify(checkpoint));
   const withPhotos = Object.values(checkpoint).filter((v) => v.length > 0).length;
   console.log(`✓ ${Object.keys(checkpoint).length} tür işlendi, ${withPhotos} tanesinde en az bir fotoğraf bulundu.`);
+  // "Tamam" = her tür EN AZ BİR KEZ arandı. Fotoğrafsız türlerin yeniden
+  // denenmesi bütçeye takılsa bile anlık görüntüyü engellemez.
+  const unsearched = ordered.filter((e) => !checkpoint[String(e.gbifKey)]).length;
+  if (unsearched > 0) console.log(`ℹ ${unsearched} tür henüz hiç aranmadı${stoppedEarly ? ' (zaman bütçesi doldu)' : ''}.`);
+  setStepOutput('complete', unsearched === 0 ? 'true' : 'false');
 }
 
 main().catch((err) => {

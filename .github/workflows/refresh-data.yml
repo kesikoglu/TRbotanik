@@ -74,6 +74,17 @@ jobs:
       - name: Paylaşılan paketi derle
         run: npm run build -w @trbotanik/shared
 
+      - name: Zaman bütçesini başlat
+        # İş 360 dk'da GitHub tarafından İPTAL edilir; iptal edilen bir işte
+        # sonraki adımlar (fotoğraflar, anlık görüntü, commit) hiç çalışmaz
+        # (run 49238374222, iki deneme). Uzun adımlar bu son tarihe göre kendi
+        # paylarını bırakarak TEMİZ biter (bkz. scripts/ingest/lib/budget.mjs):
+        #   yayılış kayıtları: son tarihten 75 dk önce durur
+        #   iNaturalist:       30 dk önce
+        #   Wikimedia:         15 dk önce (kalanı EUNIS + anlık görüntü + commit)
+        # 335 dk = 360 dk sınırından ~20 dk güvenlik payı (kurulum + önbellek kaydı).
+        run: echo "JOB_DEADLINE_EPOCH_MS=$(( ($(date +%s) + 335 * 60) * 1000 ))" >> "$GITHUB_ENV"
+
       - name: Önceki ilerlemeyi geri yükle
         uses: actions/cache/restore@v4
         with:
@@ -86,7 +97,7 @@ jobs:
           # değiştirildi ki o şüpheli veri asla geri yüklenmesin — temiz bir
           # sayfa ile (yalnızca ~15 dk süren taksonomi adımı yeniden
           # çalışacak) yeniden başlanıyor.
-          key: gbif-raw-v2-${{ github.run_id }}
+          key: gbif-raw-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             gbif-raw-v2-
 
@@ -104,9 +115,11 @@ jobs:
         run: npm run data:gbif-synonyms
 
       - name: Yayılış kayıtlarını çek (GBIF)
+        id: occurrences
         run: npm run data:gbif-occurrences
 
       - name: Lisanslı fotoğrafları ara (iNaturalist)
+        id: inat
         run: npm run data:gbif-images
 
       - name: iNaturalist'te bulunamayan türler için Wikimedia Commons'ta ara
@@ -117,9 +130,27 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: data/raw/gbif
-          key: gbif-raw-v2-${{ github.run_id }}
+          # `run_attempt` şart: "Re-run jobs" aynı run_id'yi kullanır ve önbellek
+          # anahtarları değiştirilemez — run 49238374222'nin 2. denemesi bu
+          # yüzden "Unable to reserve cache" ile kaydedilemedi, ~5.000 türlük
+          # ilerleme kayboldu.
+          key: gbif-raw-v2-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Veri tamamlanmadı — anlık görüntü atlanıyor
+        id: gate
+        run: |
+          if [ "${{ steps.occurrences.outputs.complete }}" = "true" ] && [ "${{ steps.inat.outputs.complete }}" = "true" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Yayılış kayıtları ve fotoğraf taraması tamam — anlık görüntü üretilecek."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            msg="Zaman bütçesi doldu (yayılış: ${{ steps.occurrences.outputs.complete }}, iNaturalist: ${{ steps.inat.outputs.complete }}). İlerleme önbelleğe kaydedildi; iş akışını yeniden çalıştırın, kaldığı yerden devam eder. Canlı site değişmedi."
+            echo "::notice title=Veri henüz tamamlanmadı::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: EUNIS habitat kodlarını eşleştir
+        if: steps.gate.outputs.ready == 'true'
         # Commit'li data/eunis/*.xlsx'i okur, ağ gerektirmez (bkz. o klasördeki
         # README — EEA'nın sitesi otomatik indirmeye kapalı, dosya elle eklendi).
         # `continue-on-error`: bu iyi-niyet (best-effort) zenginleştirme adımıdır;
@@ -130,6 +161,9 @@ jobs:
         run: npm run data:eunis-habitats
 
       - name: Anlık görüntüyü üret
+        # Yarım veriyle (bütçe dolmuşken) üretilen bir anlık görüntü, sitedeki
+        # tam veriyi eksik olanla değiştirirdi — bu yüzden yalnızca hazırsa.
+        if: steps.gate.outputs.ready == 'true'
         run: npm run data:gbif-build
 
       - name: Anlık görüntüyü commit'le ve push'la
@@ -138,7 +172,7 @@ jobs:
         # bunu commit'lemek, sitedeki TAM floranın (~13.000 tür) yerine birkaç
         # düzine türlük bir anlık görüntü koyup yayına alırdı. Sınırlı
         # çalıştırmalar yalnızca doğrulama içindir — commit'lenmez.
-        if: ${{ !inputs.species_limit }}
+        if: ${{ !inputs.species_limit && steps.gate.outputs.ready == 'true' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

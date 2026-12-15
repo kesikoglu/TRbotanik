@@ -21,6 +21,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { davisSquareFor, normalizeProvinceName } from '@trbotanik/shared';
 import { fetchJsonRetry, mapWithConcurrency, rateLimiter } from './lib/http.mjs';
+import { timeBudget, setStepOutput } from './lib/budget.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const RAW_DIR = resolve(here, '../../data/raw/gbif');
@@ -44,6 +45,8 @@ const CONCURRENCY = 2;
 const REQUESTS_PER_MINUTE = 240;
 const PER_SPECIES_LIMIT = Number(process.env['GBIF_OCCURRENCE_PER_SPECIES_LIMIT'] ?? 300);
 const wait = rateLimiter(REQUESTS_PER_MINUTE);
+// Bu adımdan sonra iNaturalist + Wikimedia + anlık görüntü adımlarına bırakılan süre.
+const RESERVE_MINUTES = Number(process.env['GBIF_OCCURRENCE_RESERVE_MINUTES'] ?? 75);
 
 async function fetchOccurrencesForKey(occurrenceKey, limit) {
   await wait();
@@ -114,8 +117,16 @@ async function main() {
   const pending = acceptedKeys.filter((k) => !checkpoint[String(k)]);
   console.log(`${pending.length} tür yeni işlenecek.`);
 
+  const budget = timeBudget(RESERVE_MINUTES);
+  console.log(`Zaman bütçesi: ${budget.describe()}`);
   let processed = 0;
+  let stoppedEarly = false;
   await mapWithConcurrency(pending, CONCURRENCY, async (acceptedKey) => {
+    if (budget.expired()) {
+      if (!stoppedEarly) console.log('  ⏱ zaman bütçesi doldu — kalan türler bir sonraki çalıştırmaya bırakılıyor.');
+      stoppedEarly = true;
+      return;
+    }
     try {
       const occurrenceKeys = [...groups.get(acceptedKey)];
       const seen = new Map();
@@ -147,7 +158,21 @@ async function main() {
 
   await writeFile(OCCURRENCES_FILE, JSON.stringify(checkpoint));
   const total = Object.values(checkpoint).reduce((s, arr) => s + arr.length, 0);
+  const missing = acceptedKeys.filter((k) => !checkpoint[String(k)]).length;
   console.log(`✓ ${Object.keys(checkpoint).length} tür, toplam ${total} örneklenmiş nokta.`);
+  if (stoppedEarly) {
+    console.log(
+      `ℹ Zaman bütçesi doldu: ${missing} tür henüz çekilmedi. Anlık görüntü bu çalıştırmada ` +
+        'üretilmeyecek; ilerleme önbelleğe kaydedilir ve bir sonraki çalıştırma kaldığı yerden sürer.',
+    );
+  } else if (missing > 0) {
+    // Önceki davranışla aynı: tüm türler denendi, yalnızca birkaçı geçici
+    // hatayla (429) atlandı — bunlar bir sonraki çalıştırmada yeniden denenir,
+    // anlık görüntüyü engellemez.
+    console.log(`ℹ ${missing} tür geçici hatalar nedeniyle atlandı; bir sonraki çalıştırmada yeniden denenecek.`);
+  }
+  // "Tamam" = bekleyen her tür bu çalıştırmada DENENDİ (bütçe dolmadı).
+  setStepOutput('complete', stoppedEarly ? 'false' : 'true');
 }
 
 main().catch((err) => {

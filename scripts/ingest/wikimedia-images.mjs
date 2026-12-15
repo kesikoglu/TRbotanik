@@ -23,6 +23,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchJsonRetry, rateLimiter } from './lib/http.mjs';
+import { timeBudget } from './lib/budget.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const RAW_DIR = resolve(here, '../../data/raw/gbif');
@@ -147,7 +148,15 @@ async function main() {
   const wait = rateLimiter(REQUESTS_PER_MINUTE);
   let processed = 0;
   let found = 0;
+  // Wikimedia yalnızca tamamlayıcıdır: bütçe dolarsa durur, bulunanlar kaydedilir,
+  // kalan türler bir sonraki çalıştırmada aranır — anlık görüntüyü engellemez.
+  const budget = timeBudget(Number(process.env['WIKIMEDIA_RESERVE_MINUTES'] ?? 15));
+  console.log(`Zaman bütçesi: ${budget.describe()}`);
   for (const entry of pending) {
+    if (budget.expired()) {
+      console.log(`  ⏱ zaman bütçesi doldu — ${pending.length - processed} tür bir sonraki çalıştırmaya bırakılıyor.`);
+      break;
+    }
     await wait();
     try {
       const images = await fetchImagesFor(entry.canonicalName);
