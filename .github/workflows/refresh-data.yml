@@ -207,9 +207,13 @@ jobs:
         # iş akışlarını (deploy-pages.yml dahil) tetiklemesini kasıtlı olarak
         # engeller (sonsuz döngüyü önlemek için) — yukarıdaki push bu yüzden
         # deploy-pages.yml'yi kendiliğinden tetiklemez. Site bir sonraki
-        # insan commit'ine kadar eski veriyle kalmasın diye deploy-pages.yml
-        # burada API üzerinden AÇIKÇA tetikleniyor.
+        # insan commit'ine kadar eski veriyle kalmasın diye iki yayın da
+        # burada API üzerinden AÇIKÇA tetikleniyor. deploy-hostinger.yml asıl
+        # canlı sitedir; run 50112812266'da yalnızca Pages tetiklendiği için
+        # Hostinger eski veride kalmıştı.
         if: steps.commit.outputs.pushed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run deploy-pages.yml --ref ${{ github.ref_name }}
+        run: |
+          gh workflow run deploy-pages.yml --ref ${{ github.ref_name }}
+          gh workflow run deploy-hostinger.yml --ref ${{ github.ref_name }}
